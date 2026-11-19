@@ -173,7 +173,7 @@ class Worker:
         job_result: job_context.JobResult | None,
     ):
         if retry_decision:
-            await self.app.job_manager.retry_job(
+            applied = await self.app.job_manager.retry_job(
                 job=job,
                 retry_at=retry_decision.retry_at,
                 lock=retry_decision.lock,
@@ -186,12 +186,30 @@ class Worker:
                 jobs.DeleteJobCondition.NEVER: False,
                 jobs.DeleteJobCondition.SUCCESSFUL: status == jobs.Status.SUCCEEDED,
             }[self.delete_jobs]
-            await self.app.job_manager.finish_job(
+            applied = await self.app.job_manager.finish_job(
                 job=job, status=status, delete_job=delete_job
             )
 
         assert job.id
         self._job_ids_to_abort.pop(job.id, None)
+
+        if not applied:
+            # The job was retried while this attempt ran, most likely by the stalled
+            # jobs recipe after this worker missed its heartbeats, and another worker
+            # may now be running it. That worker owns the job's status.
+            self.logger.warning(
+                f"Job {job.call_string} changed while this attempt was running "
+                "(it was probably retried as stalled and fetched by another worker). "
+                f"Its status was left unchanged and this attempt's outcome "
+                f"({status.value}) was discarded",
+                extra=self._log_extra(
+                    action="stale_job_outcome_discarded",
+                    context=context,
+                    status=status,
+                    job_result=job_result,
+                ),
+            )
+            return
 
         self.logger.debug(
             f"Acknowledged job completion {job.call_string}",

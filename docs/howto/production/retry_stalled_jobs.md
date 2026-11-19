@@ -60,3 +60,13 @@ without even considering the worker heartbeat. This parameter is deprecated and 
 removed in a next major release as it may lead to wrongly retrying jobs that are still
 running.
 :::
+
+:::{note}
+A worker considered stalled is not always dead: it may only have lost its database
+connection, or been blocked for longer than `seconds_since_heartbeat`, while its job
+kept running. When such a job is retried and another worker fetches it, the first
+worker's outcome no longer applies to it: when its attempt ends, the job's status is
+left unchanged, and the worker logs a warning (`stale_job_outcome_discarded`). The
+new attempt decides the job's status. The task itself may still have run twice,
+so make tasks that can be retried as stalled idempotent.
+:::

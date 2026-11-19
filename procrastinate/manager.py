@@ -344,20 +344,35 @@ class JobManager:
         job: jobs_module.Job,
         status: jobs_module.Status,
         delete_job: bool,
-    ) -> None:
+    ) -> bool:
         """
         Set a job to its final state (``succeeded``, ``failed`` or ``aborted``).
+
+        Only the attempt that ``job`` was read from is finished: if the job has
+        since been retried (for example by the stalled jobs recipe, after which
+        another worker may have fetched it), nothing changes.
 
         Parameters
         ----------
         job:
         status:
             ``succeeded``, ``failed`` or ``aborted``
+
+        Returns
+        -------
+        :
+            ``False`` if the job was no longer at the attempt ``job`` was read
+            from, and was left unchanged
         """
         assert job.id  # TODO remove this
-        await self.finish_job_by_id_async(
-            job_id=job.id, status=status, delete_job=delete_job
+        result = await self.connector.execute_query_one_async(
+            query=sql.queries["finish_job"],
+            job_id=job.id,
+            status=status.value,
+            delete_job=delete_job,
+            expected_attempts=job.attempts,
         )
+        return result["applied"]
 
     async def finish_job_by_id_async(
         self,
@@ -365,11 +380,12 @@ class JobManager:
         status: jobs_module.Status,
         delete_job: bool,
     ) -> None:
-        await self.connector.execute_query_async(
+        await self.connector.execute_query_one_async(
             query=sql.queries["finish_job"],
             job_id=job_id,
             status=status.value,
             delete_job=delete_job,
+            expected_attempts=None,
         )
 
     def cancel_job_by_id(
@@ -541,9 +557,13 @@ class JobManager:
         priority: int | None = None,
         queue: str | None = None,
         lock: str | None = None,
-    ) -> None:
+    ) -> bool:
         """
         Indicates that a job should be retried later.
+
+        Only the attempt that ``job`` was read from is retried: if the job has
+        since been retried (for example by the stalled jobs recipe, after which
+        another worker may have fetched it), nothing changes.
 
         Parameters
         ----------
@@ -561,15 +581,24 @@ class JobManager:
         lock:
             If set, the job will be retried with this lock. If not set, the lock remains
             unchanged.
+
+        Returns
+        -------
+        :
+            ``False`` if the job was no longer at the attempt ``job`` was read
+            from, and was left unchanged
         """
         assert job.id  # TODO remove this
-        await self.retry_job_by_id_async(
+        result = await self.connector.execute_query_one_async(
+            query=sql.queries["retry_job"],
             job_id=job.id,
             retry_at=retry_at or utils.utcnow(),
-            priority=priority,
-            queue=queue,
-            lock=lock,
+            new_priority=priority,
+            new_queue_name=queue,
+            new_lock=lock,
+            expected_attempts=job.attempts,
         )
+        return result["applied"]
 
     async def retry_job_by_id_async(
         self,
@@ -599,13 +628,14 @@ class JobManager:
             If set, the job will be retried with this lock. If not set, the lock remains
             unchanged.
         """
-        await self.connector.execute_query_async(
+        await self.connector.execute_query_one_async(
             query=sql.queries["retry_job"],
             job_id=job_id,
             retry_at=retry_at,
             new_priority=priority,
             new_queue_name=queue,
             new_lock=lock,
+            expected_attempts=None,
         )
 
     def retry_job_by_id(
@@ -619,13 +649,14 @@ class JobManager:
         """
         Sync version of `retry_job_by_id_async`.
         """
-        self.connector.get_sync_connector().execute_query(
+        self.connector.get_sync_connector().execute_query_one(
             query=sql.queries["retry_job"],
             job_id=job_id,
             retry_at=retry_at,
             new_priority=priority,
             new_queue_name=queue,
             new_lock=lock,
+            expected_attempts=None,
         )
 
     async def listen_for_jobs(

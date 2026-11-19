@@ -302,29 +302,63 @@ async def test_delete_old_jobs(
     ]
 
 
-async def test_finish_job(job_manager, job_factory, connector):
-    job = job_factory(id=1)
-    await job_manager.defer_job_async(job=job)
+async def test_finish_job(job_manager, job_factory, connector, worker_id):
+    await job_manager.defer_job_async(job=job_factory())
+    job = await job_manager.fetch_job(queues=None, worker_id=worker_id)
 
-    await job_manager.finish_job(
+    applied = await job_manager.finish_job(
         job=job, status=jobs.Status.SUCCEEDED, delete_job=False
     )
+    assert applied is True
     assert connector.queries[-1] == (
         "finish_job",
-        {"job_id": 1, "status": "succeeded", "delete_job": False},
+        {
+            "job_id": 1,
+            "status": "succeeded",
+            "delete_job": False,
+            "expected_attempts": 0,
+        },
     )
+    assert connector.jobs[1]["status"] == "succeeded"
 
 
-async def test_finish_job_with_deletion(job_manager, job_factory, connector):
-    job = job_factory(id=1)
-    await job_manager.defer_job_async(job=job)
+async def test_finish_job_with_deletion(job_manager, job_factory, connector, worker_id):
+    await job_manager.defer_job_async(job=job_factory())
+    job = await job_manager.fetch_job(queues=None, worker_id=worker_id)
 
-    await job_manager.finish_job(job=job, status=jobs.Status.SUCCEEDED, delete_job=True)
+    applied = await job_manager.finish_job(
+        job=job, status=jobs.Status.SUCCEEDED, delete_job=True
+    )
+    assert applied is True
     assert connector.queries[-1] == (
         "finish_job",
-        {"job_id": 1, "status": "succeeded", "delete_job": True},
+        {
+            "job_id": 1,
+            "status": "succeeded",
+            "delete_job": True,
+            "expected_attempts": 0,
+        },
     )
     assert 1 not in connector.jobs
+
+
+@pytest.mark.parametrize("delete_job", [False, True])
+async def test_finish_job_of_a_previous_attempt(
+    job_manager, job_factory, connector, worker_id, delete_job
+):
+    # The attempt was retried as stalled, and another worker fetched the job.
+    await job_manager.defer_job_async(job=job_factory())
+    stale_job = await job_manager.fetch_job(queues=None, worker_id=worker_id)
+    await job_manager.retry_job_by_id_async(job_id=1, retry_at=utils.utcnow())
+    other_worker_id = await job_manager.register_worker()
+    await job_manager.fetch_job(queues=None, worker_id=other_worker_id)
+
+    applied = await job_manager.finish_job(
+        job=stale_job, status=jobs.Status.SUCCEEDED, delete_job=delete_job
+    )
+    assert applied is False
+    assert connector.jobs[1]["status"] == "doing"
+    assert connector.jobs[1]["attempts"] == 1
 
 
 def test_cancel_todo_job(job_manager, job_factory, connector):
@@ -425,14 +459,15 @@ async def test_get_job_status_async(job_manager, job_factory, connector, worker_
     assert await job_manager.get_job_status_async(job_id=1) == jobs.Status.DOING
 
 
-async def test_retry_job(job_manager, job_factory, connector):
-    job = job_factory(id=1)
-    await job_manager.defer_job_async(job=job)
+async def test_retry_job(job_manager, job_factory, connector, worker_id):
+    await job_manager.defer_job_async(job=job_factory())
+    job = await job_manager.fetch_job(queues=None, worker_id=worker_id)
     retry_at = conftest.aware_datetime(2000, 1, 1)
 
-    await job_manager.retry_job(
+    applied = await job_manager.retry_job(
         job=job, retry_at=retry_at, priority=7, queue="some_queue", lock="some_lock"
     )
+    assert applied is True
     assert connector.queries[-1] == (
         "retry_job",
         {
@@ -441,8 +476,26 @@ async def test_retry_job(job_manager, job_factory, connector):
             "new_priority": 7,
             "new_queue_name": "some_queue",
             "new_lock": "some_lock",
+            "expected_attempts": 0,
         },
     )
+    assert connector.jobs[1]["status"] == "todo"
+
+
+async def test_retry_job_of_a_previous_attempt(
+    job_manager, job_factory, connector, worker_id
+):
+    # The attempt was retried as stalled, and another worker fetched the job.
+    await job_manager.defer_job_async(job=job_factory())
+    stale_job = await job_manager.fetch_job(queues=None, worker_id=worker_id)
+    await job_manager.retry_job_by_id_async(job_id=1, retry_at=utils.utcnow())
+    other_worker_id = await job_manager.register_worker()
+    await job_manager.fetch_job(queues=None, worker_id=other_worker_id)
+
+    applied = await job_manager.retry_job(job=stale_job)
+    assert applied is False
+    assert connector.jobs[1]["status"] == "doing"
+    assert connector.jobs[1]["attempts"] == 1
 
 
 @pytest.mark.parametrize(
@@ -609,6 +662,7 @@ async def test_retry_job_by_id_async(job_manager, connector, job_factory, dt):
             "new_priority": 7,
             "new_queue_name": "some_queue",
             "new_lock": "some_lock",
+            "expected_attempts": None,
         },
     )
 
@@ -628,6 +682,7 @@ def test_retry_job_by_id(job_manager, connector, job_factory, dt):
             "new_priority": 7,
             "new_queue_name": "some_queue",
             "new_lock": "some_lock",
+            "expected_attempts": None,
         },
     )
 

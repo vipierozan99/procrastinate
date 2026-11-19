@@ -457,6 +457,92 @@ async def test_get_stalled_jobs_by_heartbeat__pruned_worker(
     assert result == [pruned_job]
 
 
+@pytest.mark.parametrize(
+    "stale_report",
+    [
+        lambda manager, job: manager.finish_job(
+            job, status=jobs.Status.SUCCEEDED, delete_job=False
+        ),
+        lambda manager, job: manager.finish_job(
+            job, status=jobs.Status.SUCCEEDED, delete_job=True
+        ),
+        lambda manager, job: manager.retry_job(job),
+    ],
+    ids=["finish_job", "finish_job_and_delete", "retry_job"],
+)
+async def test_a_reclaimed_job_ignores_its_previous_worker(
+    pg_job_manager, fetched_job_factory, psycopg_connector, stale_report
+):
+    # Worker A fetched the job, then stopped heartbeating while its attempt ran on.
+    stale_job = await fetched_job_factory(queue="queue_a")
+    await psycopg_connector.execute_query_async(
+        "UPDATE procrastinate_workers SET last_heartbeat=last_heartbeat - INTERVAL '35 minutes' "
+        f"WHERE id='{stale_job.worker_id}'"
+    )
+
+    # The retry_stalled_jobs recipe hands the job to worker B. (retry_at is in the past so
+    # that the application's and the database's clocks cannot keep it from being fetched.)
+    (stalled_job,) = await pg_job_manager.get_stalled_jobs()
+    await pg_job_manager.retry_job(
+        stalled_job, retry_at=conftest.aware_datetime(2000, 1, 1)
+    )
+    worker_b = await pg_job_manager.register_worker()
+    current_job = await pg_job_manager.fetch_job(queues=None, worker_id=worker_b)
+    assert current_job.id == stale_job.id
+
+    # Worker A's attempt ends, and it reports its outcome for the job it no longer owns.
+    assert await stale_report(pg_job_manager, stale_job) is False
+
+    # Worker B is still running the job: it must still be doing, and still B's.
+    row = await psycopg_connector.execute_query_one_async(
+        f"SELECT status, worker_id, attempts FROM procrastinate_jobs WHERE id={stale_job.id}"
+    )
+    assert (row["status"], row["worker_id"], row["attempts"]) == ("doing", worker_b, 1)
+
+    # And worker B's own outcome is accepted.
+    assert await pg_job_manager.finish_job(
+        current_job, status=jobs.Status.SUCCEEDED, delete_job=False
+    )
+
+
+async def test_a_stalled_job_is_retried_once_by_concurrent_recoveries(
+    pg_job_manager, fetched_job_factory, psycopg_connector
+):
+    job = await fetched_job_factory(queue="queue_a")
+    await psycopg_connector.execute_query_async(
+        "UPDATE procrastinate_workers SET last_heartbeat=last_heartbeat - INTERVAL '35 minutes' "
+        f"WHERE id='{job.worker_id}'"
+    )
+
+    # Two runs of the retry_stalled_jobs recipe read the same stalled job.
+    (stalled_job_1,) = await pg_job_manager.get_stalled_jobs()
+    (stalled_job_2,) = await pg_job_manager.get_stalled_jobs()
+
+    assert await pg_job_manager.retry_job(stalled_job_1) is True
+    assert await pg_job_manager.retry_job(stalled_job_2) is False
+
+    row = await psycopg_connector.execute_query_one_async(
+        f"SELECT status, attempts FROM procrastinate_jobs WHERE id={job.id}"
+    )
+    assert (row["status"], row["attempts"]) == ("todo", 1)
+
+
+async def test_finish_job_by_id_is_not_fenced(
+    pg_job_manager, deferred_job_factory, psycopg_connector
+):
+    # Without an attempt to check, a "todo" job can still be finished, as before.
+    job = await deferred_job_factory()
+
+    await pg_job_manager.finish_job_by_id_async(
+        job_id=job.id, status=jobs.Status.FAILED, delete_job=False
+    )
+
+    row = await psycopg_connector.execute_query_one_async(
+        f"SELECT status FROM procrastinate_jobs WHERE id={job.id}"
+    )
+    assert row["status"] == "failed"
+
+
 async def test_register_and_unregister_worker(pg_job_manager, psycopg_connector):
     worker_id = await pg_job_manager.register_worker()
     assert worker_id is not None
@@ -782,9 +868,17 @@ async def test_finish_job_wrong_initial_status(
         job=job, status=jobs.Status.FAILED, delete_job=False
     )
 
-    with pytest.raises(exceptions.ConnectorException) as excinfo:
+    # The attempt that was read has already ended: the report is ignored.
+    assert (
         await pg_job_manager.finish_job(
             job=job, status=jobs.Status.FAILED, delete_job=delete_job
+        )
+        is False
+    )
+
+    with pytest.raises(exceptions.ConnectorException) as excinfo:
+        await pg_job_manager.finish_job_by_id_async(
+            job_id=job.id, status=jobs.Status.FAILED, delete_job=delete_job
         )
     assert 'Job was not found or not in "doing" or "todo" status' in str(
         excinfo.value.__cause__
@@ -893,10 +987,11 @@ async def test_retry_failed_job_with_queueing_lock_and_todo_sibling(
         job=job1, status=jobs.Status.FAILED, delete_job=False
     )
     await deferred_job_factory(queueing_lock="queueing_lock")
+    (failed_job1,) = await pg_job_manager.list_jobs_async(id=job1.id)
 
     with pytest.raises(exceptions.UniqueViolation):
         await pg_job_manager.retry_job(
-            job=job1, retry_at=datetime.datetime.now(datetime.UTC)
+            job=failed_job1, retry_at=datetime.datetime.now(datetime.UTC)
         )
 
 

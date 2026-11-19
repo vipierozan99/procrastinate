@@ -177,7 +177,7 @@ async def test_defer_same_job_with_queueing_lock_second_time_after_first_one_suc
     assert len(connector.jobs) == 1
 
     # 3. Finish first job
-    await connector.finish_job_run(
+    await connector.finish_job_one(
         job_id=job_rows[0]["id"], status="finished", delete_job=False
     )
 
@@ -536,7 +536,7 @@ async def test_fetch_job_one_none_lock(connector: testing.InMemoryConnector):
     assert (await connector.fetch_job_one(queues=None, worker_id=1))["id"] == 2
 
 
-async def test_finish_job_run(connector: testing.InMemoryConnector):
+async def test_finish_job_one(connector: testing.InMemoryConnector):
     await connector.defer_jobs_all(
         [
             t.JobToDefer(
@@ -556,13 +556,107 @@ async def test_finish_job_run(connector: testing.InMemoryConnector):
     job_row = await connector.fetch_job_one(queues=None, worker_id=1)
     id = job_row["id"]
 
-    await connector.finish_job_run(job_id=id, status="finished", delete_job=False)
+    await connector.finish_job_one(job_id=id, status="finished", delete_job=False)
 
     assert connector.jobs[id]["attempts"] == 1
     assert connector.jobs[id]["status"] == "finished"
 
 
-async def test_retry_job_run(connector: testing.InMemoryConnector):
+@pytest.mark.parametrize("delete_job", [False, True])
+async def test_finish_job_one_previous_attempt(
+    connector: testing.InMemoryConnector, delete_job
+):
+    await connector.defer_jobs_all(
+        [
+            t.JobToDefer(
+                queue_name="marsupilami",
+                task_name="mytask",
+                priority=0,
+                lock=None,
+                queueing_lock=None,
+                args={},
+                scheduled_at=None,
+            )
+        ]
+    )
+    connector.workers = {1: utils.utcnow(), 2: utils.utcnow()}
+    id = (await connector.fetch_job_one(queues=None, worker_id=1))["id"]
+    await connector.retry_job_one(job_id=id, retry_at=utils.utcnow())
+    await connector.fetch_job_one(queues=None, worker_id=2)
+
+    result = await connector.finish_job_one(
+        job_id=id, status="succeeded", delete_job=delete_job, expected_attempts=0
+    )
+
+    assert result == {"applied": False}
+    assert connector.jobs[id]["status"] == "doing"
+    assert connector.jobs[id]["worker_id"] == 2
+    assert connector.jobs[id]["attempts"] == 1
+
+
+async def test_retry_job_one_previous_attempt(connector: testing.InMemoryConnector):
+    await connector.defer_jobs_all(
+        [
+            t.JobToDefer(
+                queue_name="marsupilami",
+                task_name="mytask",
+                priority=0,
+                lock=None,
+                queueing_lock=None,
+                args={},
+                scheduled_at=None,
+            )
+        ]
+    )
+    connector.workers = {1: utils.utcnow(), 2: utils.utcnow()}
+    id = (await connector.fetch_job_one(queues=None, worker_id=1))["id"]
+    await connector.retry_job_one(job_id=id, retry_at=utils.utcnow())
+    await connector.fetch_job_one(queues=None, worker_id=2)
+
+    result = await connector.retry_job_one(
+        job_id=id, retry_at=utils.utcnow(), expected_attempts=0
+    )
+
+    assert result == {"applied": False}
+    assert connector.jobs[id]["status"] == "doing"
+    assert connector.jobs[id]["worker_id"] == 2
+    assert connector.jobs[id]["attempts"] == 1
+
+
+async def test_finish_and_retry_job_one_current_attempt(
+    connector: testing.InMemoryConnector,
+):
+    await connector.defer_jobs_all(
+        [
+            t.JobToDefer(
+                queue_name="marsupilami",
+                task_name="mytask",
+                priority=0,
+                lock=None,
+                queueing_lock=None,
+                args={},
+                scheduled_at=None,
+            )
+        ]
+    )
+    connector.workers = {1: utils.utcnow()}
+    id = (await connector.fetch_job_one(queues=None, worker_id=1))["id"]
+
+    result = await connector.retry_job_one(
+        job_id=id, retry_at=utils.utcnow(), expected_attempts=0
+    )
+    assert result == {"applied": True}
+
+    await connector.fetch_job_one(queues=None, worker_id=1)
+    result = await connector.finish_job_one(
+        job_id=id, status="succeeded", delete_job=False, expected_attempts=1
+    )
+    assert result == {"applied": True}
+    assert connector.jobs[id]["status"] == "succeeded"
+    assert connector.jobs[id]["attempts"] == 2
+
+
+async def test_retry_job_one(connector: testing.InMemoryConnector):
     await connector.defer_jobs_all(
         [
             t.JobToDefer(
@@ -583,7 +677,7 @@ async def test_retry_job_run(connector: testing.InMemoryConnector):
     id = job_row["id"]
 
     retry_at = conftest.aware_datetime(2000, 1, 1)
-    await connector.retry_job_run(
+    await connector.retry_job_one(
         job_id=id,
         retry_at=retry_at,
         new_priority=3,
@@ -625,12 +719,12 @@ async def start_job(connector: testing.InMemoryConnector) -> int:
     return job_row["id"]
 
 
-async def test_retry_job_run_abort_requested(connector: testing.InMemoryConnector):
+async def test_retry_job_one_abort_requested(connector: testing.InMemoryConnector):
     await defer_job(connector)
     id = await start_job(connector)
     await connector.cancel_job_one(job_id=id, abort=True, delete_job=False)
 
-    await connector.retry_job_run(
+    await connector.retry_job_one(
         job_id=id, retry_at=conftest.aware_datetime(2000, 1, 1)
     )
 
@@ -638,14 +732,14 @@ async def test_retry_job_run_abort_requested(connector: testing.InMemoryConnecto
     assert connector.jobs[id]["attempts"] == 0
 
 
-async def test_retry_job_run_queueing_lock_conflict(
+async def test_retry_job_one_queueing_lock_conflict(
     connector: testing.InMemoryConnector,
 ):
     await defer_job(connector, queueing_lock="houba")
     id = await start_job(connector)
     await defer_job(connector, queueing_lock="houba")
 
-    await connector.retry_job_run(
+    await connector.retry_job_one(
         job_id=id, retry_at=conftest.aware_datetime(2000, 1, 1)
     )
 
@@ -654,16 +748,16 @@ async def test_retry_job_run_queueing_lock_conflict(
     assert connector.events[id][-1]["type"] == "failed"
 
 
-async def test_retry_job_run_queueing_lock_conflict_failed_job(
+async def test_retry_job_one_queueing_lock_conflict_failed_job(
     connector: testing.InMemoryConnector,
 ):
     await defer_job(connector, queueing_lock="houba")
     id = await start_job(connector)
-    await connector.finish_job_run(job_id=id, status="failed", delete_job=False)
+    await connector.finish_job_one(job_id=id, status="failed", delete_job=False)
     await defer_job(connector, queueing_lock="houba")
 
     with pytest.raises(exceptions.UniqueViolation) as exc_info:
-        await connector.retry_job_run(
+        await connector.retry_job_one(
             job_id=id, retry_at=conftest.aware_datetime(2000, 1, 1)
         )
 
@@ -673,10 +767,10 @@ async def test_retry_job_run_queueing_lock_conflict_failed_job(
     assert connector.jobs[id]["status"] == "failed"
 
 
-async def test_finish_job_run_todo_job(connector: testing.InMemoryConnector):
+async def test_finish_job_one_todo_job(connector: testing.InMemoryConnector):
     id = await defer_job(connector)
 
-    await connector.finish_job_run(job_id=id, status="failed", delete_job=False)
+    await connector.finish_job_one(job_id=id, status="failed", delete_job=False)
 
     assert connector.jobs[id]["status"] == "failed"
     assert connector.jobs[id]["attempts"] == 0
@@ -697,7 +791,7 @@ async def test_cancel_job_one_abort_finished_job(
 ):
     await defer_job(connector)
     id = await start_job(connector)
-    await connector.finish_job_run(job_id=id, status="succeeded", delete_job=False)
+    await connector.finish_job_one(job_id=id, status="succeeded", delete_job=False)
     on_notification = AsyncMock()
     await connector.listen_notify(
         on_notification=on_notification, channels=["procrastinate_any_queue_v1"]
@@ -851,7 +945,7 @@ async def test_fetch_job_one_lock_keeps_creation_order(
     # The second job waits for the first one to be finished.
     assert (await connector.fetch_job_one(queues=None, worker_id=1))["id"] is None
 
-    await connector.finish_job_run(job_id=1, status="succeeded", delete_job=False)
+    await connector.finish_job_one(job_id=1, status="succeeded", delete_job=False)
     assert (await connector.fetch_job_one(queues=None, worker_id=1))["id"] == 2
 
 

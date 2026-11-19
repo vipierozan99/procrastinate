@@ -70,7 +70,8 @@ WHERE job.status = ANY(%(statuses)s::procrastinate_job_status[])
 
 -- finish_job --
 -- Finish a job, changing it from "doing" to "succeeded" or "failed"
-SELECT procrastinate_finish_job_v1(%(job_id)s, %(status)s, %(delete_job)s);
+-- When expected_attempts is set, only the attempt that read it is finished
+SELECT procrastinate_finish_job_v2(%(job_id)s, %(status)s, %(delete_job)s, %(expected_attempts)s) AS applied;
 
 -- cancel_job --
 -- Cancel a job, changing it from "todo" to "cancelled" or mark for abortion
@@ -82,7 +83,8 @@ SELECT status FROM procrastinate_jobs WHERE id = %(job_id)s;
 
 -- retry_job --
 -- Retry a job, changing it from "doing" to "todo" or from "failed" to "todo"
-SELECT procrastinate_retry_job_v2(%(job_id)s, %(retry_at)s, %(new_priority)s, %(new_queue_name)s, %(new_lock)s);
+-- When expected_attempts is set, only the attempt that read it is retried
+SELECT procrastinate_retry_job_v3(%(job_id)s, %(retry_at)s, %(new_priority)s, %(new_queue_name)s, %(new_lock)s, %(expected_attempts)s) AS applied;
 
 -- listen_queue --
 -- In this one, the argument is an identifier, shoud not be escaped the same way

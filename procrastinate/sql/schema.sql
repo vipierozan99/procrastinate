@@ -287,8 +287,13 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION procrastinate_finish_job_v1(job_id bigint, end_status procrastinate_job_status, delete_job boolean)
-    RETURNS void
+CREATE FUNCTION procrastinate_finish_job_v2(
+    job_id bigint,
+    end_status procrastinate_job_status,
+    delete_job boolean,
+    expected_attempts integer
+)
+    RETURNS boolean
     LANGUAGE plpgsql
 AS $$
 DECLARE
@@ -299,7 +304,9 @@ BEGIN
     END IF;
     IF delete_job THEN
         DELETE FROM procrastinate_jobs
-        WHERE id = job_id AND status IN ('todo', 'doing')
+        WHERE id = job_id
+            AND status IN ('todo', 'doing')
+            AND (expected_attempts IS NULL OR attempts = expected_attempts)
         RETURNING id INTO _job_id;
     ELSE
         UPDATE procrastinate_jobs
@@ -308,12 +315,18 @@ BEGIN
             attempts = CASE status
                 WHEN 'doing' THEN attempts + 1 ELSE attempts
             END
-        WHERE id = job_id AND status IN ('todo', 'doing')
+        WHERE id = job_id
+            AND status IN ('todo', 'doing')
+            AND (expected_attempts IS NULL OR attempts = expected_attempts)
         RETURNING id INTO _job_id;
     END IF;
     IF _job_id IS NULL THEN
+        IF expected_attempts IS NOT NULL THEN
+            RETURN false;
+        END IF;
         RAISE 'Job was not found or not in "doing" or "todo" status (job id: %)', job_id;
     END IF;
+    RETURN true;
 END;
 $$;
 
@@ -387,22 +400,28 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION procrastinate_retry_job_v2(
+CREATE FUNCTION procrastinate_retry_job_v3(
     job_id bigint,
     retry_at timestamp with time zone,
     new_priority integer,
     new_queue_name character varying,
-    new_lock character varying
-) RETURNS void LANGUAGE plpgsql AS $$
+    new_lock character varying,
+    expected_attempts integer
+) RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
     _job_id bigint;
     _abort_requested boolean;
     _current_status procrastinate_job_status;
 BEGIN
     SELECT status, abort_requested FROM procrastinate_jobs
-    WHERE id = job_id AND status IN ('doing', 'failed')
+    WHERE id = job_id
+        AND status IN ('doing', 'failed')
+        AND (expected_attempts IS NULL OR attempts = expected_attempts)
     FOR UPDATE
     INTO _current_status, _abort_requested;
+    IF _current_status IS NULL AND expected_attempts IS NOT NULL THEN
+        RETURN false;
+    END IF;
     IF _current_status = 'doing' AND _abort_requested THEN
         UPDATE procrastinate_jobs
         SET status = 'failed'::procrastinate_job_status
@@ -439,6 +458,7 @@ BEGIN
         RAISE 'Job was not found or has an invalid status to retry (job id: %)', job_id;
     END IF;
 
+    RETURN true;
 END;
 $$;
 

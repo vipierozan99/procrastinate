@@ -660,6 +660,42 @@ async def test_run_job_log_result(caplog, app: App, worker):
     assert "Result: 12" in record.message
 
 
+@pytest.mark.parametrize("outcome", ["succeed", "retry"])
+async def test_run_job_discards_the_outcome_of_a_reclaimed_attempt(
+    app: App, worker, caplog, outcome
+):
+    caplog.set_level("INFO")
+    connector = cast(InMemoryConnector, app.connector)
+    other_worker_id = None
+
+    @app.task(queue="yay", name="task_func", retry=1)
+    async def task_func():
+        nonlocal other_worker_id
+        # While this attempt runs, the stalled jobs recipe retries the job and
+        # another worker fetches it.
+        await app.job_manager.retry_job_by_id_async(
+            job_id=job_id, retry_at=utils.utcnow()
+        )
+        other_worker_id = await app.job_manager.register_worker()
+        await app.job_manager.fetch_job(queues=None, worker_id=other_worker_id)
+        if outcome == "retry":
+            raise ValueError("this attempt failed")
+
+    job_id = await task_func.defer_async()
+
+    await start_worker(worker)
+
+    await wait_for(
+        lambda: any(r.action == "stale_job_outcome_discarded" for r in caplog.records)
+    )
+
+    # The job is still the other worker's, and still running.
+    job_row = connector.jobs[job_id]
+    assert (job_row["status"], job_row["worker_id"]) == ("doing", other_worker_id)
+    assert job_row["attempts"] == 1
+    assert not any(r.action == "finish_task" for r in caplog.records)
+
+
 async def test_run_task_not_found_status(app: App, worker, caplog):
     job = await app.job_manager.defer_job_async(
         Job(
@@ -877,18 +913,18 @@ async def test_abort_async_job_while_finishing(app: App, worker, mocker: MockerF
     does not prevent the job status from being updated
     """
     connector = cast(InMemoryConnector, app.connector)
-    original_finish_job_run = connector.finish_job_run
+    original_finish_job_one = connector.finish_job_one
 
     finish_job_started_event = asyncio.Event()
     complete_finish_job_event = asyncio.Event()
 
-    async def delayed_finish_job_run(**arguments):
+    async def delayed_finish_job_one(**arguments):
         finish_job_started_event.set()
         await complete_finish_job_event.wait()
-        return await original_finish_job_run(**arguments)
+        return await original_finish_job_one(**arguments)
 
-    connector.finish_job_run = mocker.AsyncMock(name="finish_job_run")
-    connector.finish_job_run.side_effect = delayed_finish_job_run
+    connector.finish_job_one = mocker.AsyncMock(name="finish_job_one")
+    connector.finish_job_one.side_effect = delayed_finish_job_one
 
     @app.task(queue="yay", name="task_func")
     async def task_func():
